@@ -2,7 +2,9 @@ package main
 
 import (
 	"gin-future/config"
+	"gin-future/logger"
 	"gin-future/routes"
+	"os"
 
 	"gin-future/middleware"
 
@@ -16,12 +18,20 @@ func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Fatal("Error loading .env file")
 	}
+
+	// init logger - harus sebelum yang lain supaya log bisa dipakai di seluruh aplikasi
+	logger.Init()
+	defer logger.Log.Sync() // pastikan buffer log dibersihkan saat aplikasi selesai
+
 	config.ConnectDB()
 	router := gin.Default()
 
+	// middleware logger untuk mencatat semua request yang masuk
+	router.Use(middleware.LoggerMiddleware())
 	//cors middleware
 	router.Use(middleware.CorsMiddleware())
 	routes.SetupRoutes(router)
 
-	router.Run("10.3.1.248:3000")
+	logger.Info("server starting on " + os.Getenv("APP_IP") + ":" + os.Getenv("APP_PORT"))
+	router.Run(os.Getenv("APP_IP") + ":" + os.Getenv("APP_PORT"))
 }
