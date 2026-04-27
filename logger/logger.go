@@ -13,6 +13,44 @@ var (
 	once sync.Once
 )
 
+// rabbitMQCore: custom zapcore agar setiap log juga dikirim ke RabbitMQ
+type rabbitMQCore struct {
+	encoder zapcore.Encoder
+	level   zapcore.LevelEnabler
+}
+
+func (r *rabbitMQCore) Enabled(level zapcore.Level) bool {
+	return r.level.Enabled(level)
+}
+
+func (r *rabbitMQCore) With(fields []zapcore.Field) zapcore.Core {
+	clone := *r
+	clone.encoder = r.encoder.Clone()
+	for _, f := range fields {
+		f.AddTo(clone.encoder)
+	}
+	return &clone
+}
+
+func (r *rabbitMQCore) Check(entry zapcore.Entry, checked *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if r.Enabled(entry.Level) {
+		return checked.AddCore(entry, r)
+	}
+	return checked
+}
+
+func (r *rabbitMQCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
+	buf, err := r.encoder.EncodeEntry(entry, fields)
+	if err != nil {
+		return err
+	}
+	// async agar tidak block request
+	go publishToRabbitMQ(buf.Bytes())
+	return nil
+}
+
+func (r *rabbitMQCore) Sync() error { return nil }
+
 func Init() {
 	once.Do(func() {
 		// buat folder logs kalau belum ada
@@ -39,7 +77,7 @@ func Init() {
 			zapcore.DebugLevel, // log semua level (debug ke atas)
 		)
 
-		// --- OUTPUT 1: file app.log (semua level) ---
+		// --- OUTPUT 2: file error.log (hanya error & fatal) ---
 		errorLogFile, _ := os.OpenFile("logs/error.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		errorFileCore := zapcore.NewCore(
 			zapcore.NewJSONEncoder(encoderConfig),
@@ -54,8 +92,14 @@ func Init() {
 			zapcore.DebugLevel,                       // log semua level ke terminal
 		)
 
+		// RabbitMQ core — kirim log level Info ke atas (Info, Warn, Error)
+		mqCore := &rabbitMQCore{
+			encoder: zapcore.NewJSONEncoder(encoderConfig),
+			level:   zapcore.InfoLevel, // kirim log Info ke atas
+		}
+
 		// gabungkan semua output
-		core := zapcore.NewTee(appFileCore, errorFileCore, consoleCore)
+		core := zapcore.NewTee(appFileCore, errorFileCore, consoleCore, mqCore)
 		Log = zap.New(core, zap.AddCaller()) // tambahkan caller info (file:line)
 	})
 }

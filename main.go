@@ -23,6 +23,12 @@ func main() {
 	logger.Init()
 	defer logger.Log.Sync() // pastikan buffer log dibersihkan saat aplikasi selesai
 
+	// ── RabbitMQ ──
+	if err := logger.InitRabbitMQ(os.Getenv("RABBITMQ_URL")); err != nil {
+		log.Printf("RabbitMQ not available: %v", err)
+	}
+	defer logger.CloseRabbitMQ() // pastikan koneksi RabbitMQ ditutup saat aplikasi berhenti
+
 	config.ConnectDB()
 	router := gin.Default()
 
