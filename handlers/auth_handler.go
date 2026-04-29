@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
@@ -98,6 +99,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	})
 }
 
+// Login — update: sekarang return access token + refresh token
 func (h *AuthHandler) Login(c *gin.Context) {
 	var input struct {
 		Email    string `json:"email" binding:"required,email"`
@@ -141,13 +143,119 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	// generate refresh token
+	refreshToken, err := utils.GenerateRefreshToken(user.ID.Hex())
+	if err != nil {
+		logger.Error("failed to generate refresh token", zap.String("error", err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
+		return
+	}
+
+	// simpan refresh token ke database
+	_, err = col.UpdateOne(ctx,
+		bson.M{"_id": user.ID},
+		bson.M{"$set": bson.M{"refresh_token": refreshToken}},
+	)
+
+	if err != nil {
+		logger.Error("failed to save refresh token", zap.String("error", err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save token"})
+		return
+	}
+
 	logger.Info("user login success",
 		zap.String("email", input.Email),
 		zap.String("ip", c.ClientIP()),
 	)
 
 	c.JSON(http.StatusOK, gin.H{
-		"message": "login success",
-		"token":   token,
+		"message":       "login success",
+		"token":         token,
+		"refresh_token": refreshToken,
 	})
+}
+
+// Refresh — tukar refresh token dengan access token baru
+func (h *AuthHandler) Refresh(c *gin.Context) {
+	var input struct {
+		RefreshToken string `json:"refresh_token" binding:"required"`
+	}
+
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	//validasi refresh token
+	claims, err := utils.ValidateRefreshToken(input.RefreshToken)
+	if err != nil {
+		logger.Warn("invalid refresh token", zap.String("error", err.Error()))
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
+		return
+	}
+
+	// cek refresh token di database — pastikan belum di-logout
+	col := userCollection()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	userID, _ := primitive.ObjectIDFromHex(claims.UserID) //konversi string userID dari claims menjadi ObjectID untuk query database
+	var user models.User
+	err = col.FindOne(ctx, bson.M{
+		"_id":           userID,
+		"refresh_token": input.RefreshToken, // ← harus cocok dengan yang di DB
+	}).Decode(&user)
+
+	if err != nil {
+		logger.Warn("refresh token not found in db", zap.String("user_id", claims.UserID))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "refresh token invalid or already used"})
+		return
+	}
+
+	// generate access token baru
+	newAccessToken, err := utils.GenerateToken(user.ID.Hex(), user.Email)
+	if err != nil {
+		logger.Error("failed to generate new access token", zap.String("error", err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
+		return
+	}
+
+	// generate refresh token baru (rotate refresh token)
+	newRefreshToken, err := utils.GenerateRefreshToken(user.ID.Hex())
+	if err != nil {
+		logger.Error("failed to generate new refresh token", zap.String("error", err.Error()))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
+		return
+	}
+
+	// update refresh token di database
+	col.UpdateOne(ctx,
+		bson.M{"_id": user.ID},
+		bson.M{"$set": bson.M{"refresh_token": newRefreshToken}},
+	)
+
+	logger.Info("token refreshed", zap.String("user_id", claims.UserID))
+
+	c.JSON(http.StatusOK, gin.H{
+		"access_token":  newAccessToken,
+		"refresh_token": newRefreshToken,
+	})
+}
+
+// Logout — hapus refresh token dari database
+func (h *AuthHandler) Logout(c *gin.Context) {
+	userID := c.GetString("userID") // dari auth middleware
+
+	col := userCollection()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	id, _ := primitive.ObjectIDFromHex(userID)
+	col.UpdateOne(ctx,
+		bson.M{"_id": id},
+		bson.M{"$unset": bson.M{"refresh_token": ""}}, //hapus field refresh_token
+	)
+
+	logger.Info("user logout", zap.String("user_id", userID))
+	c.JSON(http.StatusOK, gin.H{"message": "logout success"})
 }
